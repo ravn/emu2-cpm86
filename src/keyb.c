@@ -639,14 +639,24 @@ static void exit_keyboard(void)
     close(tty_fd);
 }
 
+static int tty_open_failed = 0;
+
 static void init_keyboard(void)
 {
     if(tty_fd < 0)
     {
+        if(tty_open_failed)
+            return;  /* headless: pretend "no key ready" instead of killing emu */
         tty_fd = open("/dev/tty", O_NOCTTY | O_RDONLY);
         if(tty_fd < 0)
-            print_error("error in %s[%d] at open TTY, %s\n",
-                        __func__, __LINE__, strerror(errno));
+        {
+            tty_open_failed = 1;
+            fprintf(stderr,
+                    "%s: warning: /dev/tty not available (%s); "
+                    "running headless, keyboard disabled.\n",
+                    prog_name, strerror(errno));
+            return;
+        }
         atexit(exit_keyboard);
     }
     set_raw_term(1);
