@@ -597,8 +597,15 @@ static int dos_rw_record_fcb(unsigned addr, int write, int update, int seq)
     dos_error = 0;
     if(n == rsize)
         return 0; // read/write full record
-    else if(!n || write)
-        return 1; // EOF on read, disk full on write
+    else if(!n && !write)
+    {
+        // Past-EOF reads return EOF *and* zero the DTA record (real CP/M-86
+        // behaviour); leaving stale buffer bytes lets callers copy garbage.
+        memset(buf, 0, rsize);
+        return 1; // EOF on read
+    }
+    else if(write)
+        return 1; // disk full on write
     else
     {
         for(unsigned i = n; i < rsize; i++)

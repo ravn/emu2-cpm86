@@ -765,7 +765,12 @@ int cpm86_load_cmd(FILE *f, const char *cmdline)
     CPM_GDESC(0x00, (uint32_t)code_par << 4, cpm_code_seg); // code group
     CPM_GDESC(0x06, sp_top, cpm_data_seg);                  // data group (len = SP top)
     CPM_GDESC(0x0C, (uint32_t)extra_par << 4, extra_seg);   // extra group (0 if none)
-    CPM_GDESC(0x12, (uint32_t)stack_par << 4, stack_seg);   // stack group (0 if none)
+    // DRI semantics (proven by CPADDNET's crt0 at code:3538: "mov sp,[bp+0x12];
+    // inc sp" then push): the stack-group length field is the OFFSET OF THE LAST
+    // VALID BYTE, so the first push from length+1 lands its word inside the
+    // group.  Writing size_bytes here overflowed the first push one byte past
+    // the group top and clobbered the next MCB's signature byte.
+    CPM_GDESC(0x12, ((uint32_t)stack_par << 4) - (stack_par ? 1 : 0), stack_seg); // stack group
     CPM_GDESC(0x18, (uint32_t)aux_par[0] << 4, aux_seg[0]); // aux group 1
     CPM_GDESC(0x1E, (uint32_t)aux_par[1] << 4, aux_seg[1]); // aux group 2
     CPM_GDESC(0x24, (uint32_t)aux_par[2] << 4, aux_seg[2]); // aux group 3

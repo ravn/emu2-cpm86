@@ -454,14 +454,46 @@ static int mcb_is_free(uint16_t mcb)
     return mcb_ok(mcb) && mcb_owner(mcb) == 0;
 }
 
+// Chain walk guard.  The MCB chain must terminate on a 'Z' block; if a guest
+// program overwrites a chain block (size/owner garbage) the walk in
+// mcb_alloc_new()/mcb_grow_max() never reaches 'Z' and emu2 spins on the host
+// forever -- this is what looked like "CPADDNET/CPGENNET hang under emu2".
+// Bail out with a full chain dump instead: a hanging emulator hides the
+// corruption, an error message localises it.
+#define MCB_CHAIN_GUARD 4096
+
+static void mcb_chain_bailout(const char *where, uint16_t stuck_at)
+{
+    uint16_t m = mcb_start;
+    int n = 0;
+    fprintf(stderr, "[emu2] MCB chain never terminates (stuck in %s at mcb:$%04X)\n",
+            where, stuck_at);
+    while(n++ < MCB_CHAIN_GUARD)
+    {
+        int last = mcb_is_last(m);
+        fprintf(stderr, "  mcb:$%04X '%c' owner:$%04X size:$%04X\n",
+                m, memory[m * 16] ? memory[m * 16] : '?', mcb_owner(m), mcb_size(m));
+        if(last)
+            break;
+        m = mcb_next(m);
+        if(!m)
+            break;
+    }
+    fflush(stderr);
+    print_error("corrupted MCB chain (walk exceeded %d blocks)\n", MCB_CHAIN_GUARD);
+}
+
 static uint16_t mcb_grow_max(uint16_t mcb)
 {
     uint16_t total = mcb_size(mcb);
     if(mcb_is_last(mcb))
         return total;
     uint16_t nxt = mcb_next(mcb);
+    int guard = 0;
     while(mcb_is_free(nxt))
     {
+        if(++guard > MCB_CHAIN_GUARD)
+            mcb_chain_bailout("grow merge", nxt);
         debug(debug_dos, "\t+ mcb:$%04X size:$%04X merging with mcb:$%04X size:$%04X\n",
               mcb, mcb_size(mcb), nxt, mcb_size(nxt));
         total += 1 + mcb_size(nxt);
@@ -486,8 +518,11 @@ static uint16_t mcb_alloc_new(uint16_t size, uint16_t owner, uint16_t *max)
     int stg = mcb_alloc_st & 0x3F;
     int best_slack = 0xFFFFF;
     *max = 0;
+    int guard = 0;
     while(1)
     {
+        if(++guard > MCB_CHAIN_GUARD)
+            mcb_chain_bailout("alloc scan", mcb);
         if(mcb_is_free(mcb))
         {
             int slack = mcb_grow_max(mcb) - size;
@@ -556,8 +591,11 @@ void mcb_init(uint16_t mem_start, uint16_t mem_end)
 void mem_poison_free(uint8_t val)
 {
     uint16_t mcb = mcb_start;
+    int guard = 0;
     while(1)
     {
+        if(++guard > MCB_CHAIN_GUARD)
+            mcb_chain_bailout("poison scan", mcb);
         if(mcb_is_free(mcb))
         {
             uint32_t base = (uint32_t)(mcb + 1) * 16;
@@ -603,8 +641,11 @@ uint16_t mem_alloc_segment(uint16_t size, uint16_t *max)
 void mem_free_owner(uint16_t psp_seg)
 {
     uint16_t mcb = mcb_start;
+    int guard = 0;
     while(1)
     {
+        if(++guard > MCB_CHAIN_GUARD)
+            mcb_chain_bailout("free owner scan", mcb);
         int last = mcb_is_last(mcb);
         if(mcb_ok(mcb) && mcb_owner(mcb) == psp_seg)
         {
