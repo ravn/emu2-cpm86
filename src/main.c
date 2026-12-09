@@ -258,15 +258,178 @@ static void init_bios_mem(void)
 }
 
 // Write the full 1 MB guest RAM flat image to the file named by EMU2_RAMDUMP.
+// Also write a short sidecar <path>.cpu containing final register state so
+// post-mortem can locate the exact instruction the guest was last executing.
 static void dump_ram_on_exit(void)
 {
     const char *path = getenv("EMU2_RAMDUMP");
     if(!path)
         return;
     FILE *f = fopen(path, "wb");
+    if(f)
+    {
+        fwrite(memory, 1, 0x100000, f);
+        fclose(f);
+    }
+    char cpupath[1024];
+    snprintf(cpupath, sizeof(cpupath), "%s.cpu", path);
+    FILE *c = fopen(cpupath, "w");
+    if(c)
+    {
+        fprintf(c, "AX=%04X BX=%04X CX=%04X DX=%04X\n",
+                cpuGetAX(), cpuGetBX(), cpuGetCX(), cpuGetDX());
+        fprintf(c, "SP=%04X BP=%04X SI=%04X DI=%04X\n",
+                cpuGetSP(), cpuGetBP(), cpuGetSI(), cpuGetDI());
+        fprintf(c, "CS=%04X IP=%04X SS=%04X DS=%04X ES=%04X\n",
+                cpuGetCS(), cpuGetIP(), cpuGetSS(), cpuGetDS(), cpuGetES());
+        fclose(c);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ELF core dump (EMU2_COREDUMP=<path>)
+//
+// Writes a standard ELF32 core file with one PT_LOAD covering the full 1 MB
+// guest address space and a PT_NOTE containing an NT_PRSTATUS register block
+// in Linux i386 layout.  Opened by gdb, objdump, readelf, radare2, Ghidra,
+// pyelftools — see docs/DEBUGGING.md for the cookbook.
+//
+// 8086 real-mode registers are stored in the low 16 bits of the i386 32-bit
+// fields; segment selectors (cs/ds/ss/es/fs/gs) go directly to their
+// matching i386 fields.  GDB's "set architecture i8086" reads segment:offset
+// from cs:eip.  eflags gets a safe default (reserved bit 1 set) because
+// emu2's public cpuGet API doesn't expose the full flags word.
+// ---------------------------------------------------------------------------
+
+/* Linux i386 elf_prstatus; layout is ABI, mirror the kernel's struct exactly. */
+struct emu2_elf_siginfo { int32_t si_signo, si_code, si_errno; };
+struct emu2_elf_timeval { int32_t tv_sec, tv_usec; };
+struct emu2_user_regs_i386 {
+    uint32_t ebx, ecx, edx, esi, edi, ebp, eax;
+    uint32_t ds, es, fs, gs;
+    uint32_t orig_eax;
+    uint32_t eip;
+    uint32_t cs;
+    uint32_t eflags;
+    uint32_t esp;
+    uint32_t ss;
+};
+struct emu2_prstatus_i386 {
+    struct emu2_elf_siginfo pr_info;
+    int16_t pr_cursig;
+    uint16_t pr_pad0;
+    uint32_t pr_sigpend, pr_sighold;
+    int32_t pr_pid, pr_ppid, pr_pgrp, pr_sid;
+    struct emu2_elf_timeval pr_utime, pr_stime, pr_cutime, pr_cstime;
+    struct emu2_user_regs_i386 pr_reg;
+    int32_t pr_fpvalid;
+};
+
+static void dump_core_on_exit(void)
+{
+    const char *path = getenv("EMU2_COREDUMP");
+    if(!path)
+        return;
+    FILE *f = fopen(path, "wb");
     if(!f)
         return;
-    fwrite(memory, 1, 0x100000, f);
+
+    /* ---- build NT_PRSTATUS note ---- */
+    struct emu2_prstatus_i386 prs;
+    memset(&prs, 0, sizeof(prs));
+    prs.pr_pid = (int32_t)getpid();
+    prs.pr_reg.eax = cpuGetAX();
+    prs.pr_reg.ebx = cpuGetBX();
+    prs.pr_reg.ecx = cpuGetCX();
+    prs.pr_reg.edx = cpuGetDX();
+    prs.pr_reg.esi = cpuGetSI();
+    prs.pr_reg.edi = cpuGetDI();
+    prs.pr_reg.ebp = cpuGetBP();
+    prs.pr_reg.esp = cpuGetSP();
+    prs.pr_reg.eip = cpuGetIP();
+    prs.pr_reg.cs  = cpuGetCS();
+    prs.pr_reg.ds  = cpuGetDS();
+    prs.pr_reg.es  = cpuGetES();
+    prs.pr_reg.ss  = cpuGetSS();
+    prs.pr_reg.fs  = 0;
+    prs.pr_reg.gs  = 0;
+    prs.pr_reg.eflags = 0x00000202; /* reserved bit 1 + IF; emu2 API hides full flags */
+
+    const char note_name[] = "CORE"; /* 5 bytes incl NUL, padded to 8 */
+    uint32_t note_namesz = sizeof(note_name); /* 5 */
+    uint32_t note_descsz = sizeof(prs);
+    uint32_t note_type   = 1; /* NT_PRSTATUS */
+    /* Note layout: namesz(4) descsz(4) type(4) name(pad to 4) desc(pad to 4) */
+    uint32_t note_total = 12 + ((note_namesz + 3) & ~3u) + ((note_descsz + 3) & ~3u);
+
+    /* ---- ELF32 header ---- */
+    uint8_t ehdr[52] = {0};
+    ehdr[0]=0x7f; ehdr[1]='E'; ehdr[2]='L'; ehdr[3]='F';
+    ehdr[4]=1;    /* EI_CLASS = ELFCLASS32 */
+    ehdr[5]=1;    /* EI_DATA  = ELFDATA2LSB */
+    ehdr[6]=1;    /* EI_VERSION = EV_CURRENT */
+    /* e_type = ET_CORE (4) */        ehdr[16]=4;
+    /* e_machine = EM_386 (3) */      ehdr[18]=3;
+    /* e_version = 1 */               ehdr[20]=1;
+    /* e_phoff = 52 */                ehdr[28]=52;
+    /* e_ehsize = 52 */               ehdr[40]=52;
+    /* e_phentsize = 32 */            ehdr[42]=32;
+    /* e_phnum = 2 (NOTE + LOAD) */   ehdr[44]=2;
+
+    /* ---- program headers ---- */
+    uint32_t phoff = 52;
+    uint32_t note_off = phoff + 2 * 32;
+    uint32_t load_off = note_off + note_total;
+    uint32_t mem_size = 0x100000;
+
+    uint8_t phdr_note[32] = {0};
+    phdr_note[0]=4; /* PT_NOTE */
+    /* p_offset */ phdr_note[4]  = note_off      & 0xFF;
+                   phdr_note[5]  = (note_off>>8) & 0xFF;
+                   phdr_note[6]  = (note_off>>16)& 0xFF;
+                   phdr_note[7]  = (note_off>>24)& 0xFF;
+    /* p_filesz */ phdr_note[16] = note_total      & 0xFF;
+                   phdr_note[17] = (note_total>>8) & 0xFF;
+                   phdr_note[18] = (note_total>>16)& 0xFF;
+                   phdr_note[19] = (note_total>>24)& 0xFF;
+
+    uint8_t phdr_load[32] = {0};
+    phdr_load[0]=1; /* PT_LOAD */
+    /* p_offset */ phdr_load[4]  = load_off      & 0xFF;
+                   phdr_load[5]  = (load_off>>8) & 0xFF;
+                   phdr_load[6]  = (load_off>>16)& 0xFF;
+                   phdr_load[7]  = (load_off>>24)& 0xFF;
+    /* p_vaddr = 0, p_paddr = 0 */
+    /* p_filesz = p_memsz = 1 MB */
+    phdr_load[16] = mem_size       & 0xFF;
+    phdr_load[17] = (mem_size>>8)  & 0xFF;
+    phdr_load[18] = (mem_size>>16) & 0xFF;
+    phdr_load[19] = (mem_size>>24) & 0xFF;
+    phdr_load[20] = phdr_load[16];
+    phdr_load[21] = phdr_load[17];
+    phdr_load[22] = phdr_load[18];
+    phdr_load[23] = phdr_load[19];
+    /* p_flags = PF_R|PF_W|PF_X (7) */ phdr_load[24]=7;
+    /* p_align = 1 */                  phdr_load[28]=1;
+
+    fwrite(ehdr, 1, sizeof(ehdr), f);
+    fwrite(phdr_note, 1, sizeof(phdr_note), f);
+    fwrite(phdr_load, 1, sizeof(phdr_load), f);
+
+    /* NT_PRSTATUS note */
+    fwrite(&note_namesz, 4, 1, f);
+    fwrite(&note_descsz, 4, 1, f);
+    fwrite(&note_type,   4, 1, f);
+    fwrite(note_name, 1, note_namesz, f);
+    uint8_t pad[4] = {0};
+    size_t namepad = ((note_namesz + 3) & ~3u) - note_namesz;
+    if(namepad) fwrite(pad, 1, namepad, f);
+    fwrite(&prs, 1, note_descsz, f);
+    size_t descpad = ((note_descsz + 3) & ~3u) - note_descsz;
+    if(descpad) fwrite(pad, 1, descpad, f);
+
+    /* PT_LOAD contents: full 1 MB flat guest memory */
+    fwrite(memory, 1, mem_size, f);
     fclose(f);
 }
 
@@ -475,6 +638,8 @@ int main(int argc, char **argv)
 
     if(getenv("EMU2_RAMDUMP"))
         atexit(dump_ram_on_exit);
+    if(getenv("EMU2_COREDUMP"))
+        atexit(dump_core_on_exit);
 
     if(bin_load_addr >= 0)
     {
