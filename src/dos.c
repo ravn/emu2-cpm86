@@ -578,6 +578,20 @@ static int dos_rw_record_fcb(unsigned addr, int write, int update, int seq)
     if(write)
         handle_written[get_fcb_handle()] = 1;
     unsigned n = write ? fwrite(buf, 1, rsize, f) : fread(buf, 1, rsize, f);
+    if(getenv("EMU2_TRACE_RW"))
+    {
+        uint8_t *nm = memory + fcb + 1;
+        fprintf(stderr, "[rw] %c n=%.8s pos=%u dta=%04x seq=%d n=%u",
+                write ? 'W' : 'R', nm, pos, dosDTA, seq, n);
+        if(!write)
+        {
+            // Content fingerprint so two runs' reads can be diffed byte-wise
+            fprintf(stderr, " bytes=");
+            for(unsigned i = 0; i < rsize && i < 32; i++)
+                fprintf(stderr, "%02x", buf[i]);
+        }
+        fputc('\n', stderr);
+    }
     // CP/M-86 random writes are write-through; flush so another FCB or stat() sees the new data.
     if(write && n)
         fflush(f);
@@ -1563,12 +1577,20 @@ static void psp_save_vectors(uint16_t psp_seg)
 // DOS int 21
 void intr21(void)
 {
+    if(getenv("EMU2_TRACE_BDOS"))
+        fprintf(stderr, "[dos21] AX=%04x BX=%04x CX=%04x DX=%04x from %04x:%04x\n",
+                cpuGetAX(), cpuGetBX(), cpuGetCX(), cpuGetDX(),
+                cpuGetStack(2), cpuGetStack(0));
     // Check CP/M call, INT 21h from address 0x000C0
     if(cpuGetAddress(cpuGetStack(2), cpuGetStack(0)) == 0xC2)
     {
         debug(debug_dos, "CP/M CALL: ");
         int old_ax = cpuGetAX();
         int ip = cpuGetStack(10), cs = cpuGetStack(8), flags = cpuGetStack(4);
+        if(getenv("EMU2_TRACE_BDOS"))
+            fprintf(stderr, "[call21] AX=%04x BX=%04x CX=%04x DX=%04x ret=%04x:%04x tramp=%04x:%04x\n",
+                    old_ax, cpuGetBX(), cpuGetCX(), cpuGetDX(),
+                    cpuGetStack(13), cpuGetStack(12), cpuGetStack(15), cpuGetStack(14));
         // Fix-up registers
         cpuSetAX((cpuGetCX() << 8) | (old_ax & 0xFF));
         cpuSetSP(cpuGetSP() + 6);

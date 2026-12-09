@@ -1371,6 +1371,14 @@ void intr_cpm_bdos(void)
     unsigned func = cpuGetCX() & 0xFF;
     unsigned dx = cpuGetDX();
 
+    if(getenv("EMU2_TRACE_BDOS"))
+    {
+        uint32_t sb = ((uint32_t)cpuGetSS() * 16 + cpuGetSP()) & 0xFFFFF;
+        fprintf(stderr, "[bdos] f=%02x AX=%04x BX=%04x CX=%04x DX=%04x from %04x:%04x\n",
+                func, cpuGetAX(), cpuGetBX(), cpuGetCX(), cpuGetDX(),
+                memory[sb + 2] | (memory[sb + 3] << 8), memory[sb] | (memory[sb + 1] << 8));
+    }
+
     // BDOS preserves SI/DI/BP/DS/SS (CP/M-86 System Guide S4.1); not ES.
     unsigned saved_si = cpuGetSI(), saved_di = cpuGetDI(), saved_bp = cpuGetBP();
     unsigned saved_ds = cpuGetDS(), saved_ss = cpuGetSS();

@@ -631,6 +631,9 @@ void mem_free_segment(uint16_t seg)
 
 uint16_t mem_alloc_segment(uint16_t size, uint16_t *max)
 {
+    if(getenv("EMU2_TRACE_BDOS"))
+        fprintf(stderr, "[alloc] size=%04X par from %04x:%04x\n", size,
+                cpuGetCS(), cpuGetIP());
     uint16_t mcb = mcb_alloc_new(size, current_PSP, max);
     if(mcb)
         return 1 + mcb;
