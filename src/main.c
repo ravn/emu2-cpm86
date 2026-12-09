@@ -433,6 +433,32 @@ static void dump_core_on_exit(void)
     fclose(f);
 }
 
+static void dump_mem_ranges(void)
+{
+    const char *dd = getenv("EMU2_DUMPMEM");
+    if(!dd)
+        return;
+    char buf[512];
+    strncpy(buf, dd, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    char *tok = strtok(buf, ",");
+    while(tok)
+    {
+        unsigned lo, cnt;
+        char fname[128];
+        if(sscanf(tok, "%x-%x-%127s", &lo, &cnt, fname) == 3)
+        {
+            FILE *o = fopen(fname, "wb");
+            if(o)
+            {
+                fwrite(memory + (lo & 0xFFFFF), 1, cnt, o);
+                fclose(o);
+            }
+        }
+        tok = strtok(NULL, ",");
+    }
+}
+
 int main(int argc, char **argv)
 {
     int i;
@@ -676,6 +702,10 @@ int main(int argc, char **argv)
     if(!skip_init_bios)
         init_bios_mem();
     video_init_mem();
+    // EMU2_DUMPMEM=lo-count-file[,lo-count-file...]: dump physical ranges on exit
+    // (catches every exit() path, incl. CP/M-style terminations that skip INT 21/4C).
+    if(getenv("EMU2_DUMPMEM"))
+        atexit(dump_mem_ranges);
     while(1)
     {
         exit_cpu = 0;

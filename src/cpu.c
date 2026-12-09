@@ -68,23 +68,95 @@ static uint8_t parity_table[256];
 
 static uint16_t irq_mask; // IRQs pending
 
+static uint32_t watch_lo, watch_hi, watch_lo2, watch_hi2; static int watch_n2;
+static int watch_init = -1;
+
 static uint8_t GetMemAbsB(uint32_t addr)
 {
+    if(watch_init < 0)
+    {
+        const char *e = getenv("EMU2_WATCHMEM");
+        watch_init = 0;
+        if(e && strlen(e) >= 9)
+        {
+            if(sscanf(e, "%8x-%8x,%8x-%8x", &watch_lo, &watch_hi, &watch_lo2, &watch_hi2) == 4)
+                watch_n2 = 1;
+            else if(sscanf(e, "%8x-%8x", &watch_lo, &watch_hi) == 2)
+                watch_n2 = 0;
+            watch_init = 1;
+        }
+    }
+    if(watch_init == 1 && ((addr & 0xFFFFF) >= watch_lo && (addr & 0xFFFFF) <= watch_hi ||
+       (watch_n2 && (addr & 0xFFFFF) >= watch_lo2 && (addr & 0xFFFFF) <= watch_hi2)))
+        debug(debug_cpu, "[mem] %05X = %02x  at %04X:%04X\n", addr & 0xFFFFF,
+                memory[addr & 0xFFFFF], sregs[CS], ip);
     return memory[addr & 0xFFFFF];
 }
 
 static uint16_t GetMemAbsW(uint32_t addr)
 {
+    if(watch_init < 0)
+    {
+        const char *e = getenv("EMU2_WATCHMEM");
+        watch_init = 0;
+        if(e && strlen(e) >= 9)
+        {
+            if(sscanf(e, "%8x-%8x,%8x-%8x", &watch_lo, &watch_hi, &watch_lo2, &watch_hi2) == 4)
+                watch_n2 = 1;
+            else if(sscanf(e, "%8x-%8x", &watch_lo, &watch_hi) == 2)
+                watch_n2 = 0;
+            watch_init = 1;
+        }
+    }
+    if(watch_init == 1 && ((addr & 0xFFFFF) >= watch_lo && (addr & 0xFFFFF) <= watch_hi ||
+       (watch_n2 && (addr & 0xFFFFF) >= watch_lo2 && (addr & 0xFFFFF) <= watch_hi2)))
+        debug(debug_cpu, "[memw] %05X = %04x  at %04X:%04X\n", addr & 0xFFFFF,
+                memory[addr & 0xFFFFF] + 256 * memory[(addr + 1) & 0xFFFFF],
+                sregs[CS], ip);
+    if(watch_init == 1 && sregs[CS] == 0x0098 &&
+       (ip == 0x217B || ip == 0x217E || ip == 0x2189 || ip == 0x218C ||
+        ip == 0x331F || ip == 0x3323))
+        debug(debug_cpu, "[help] %05X = %04x  at 0098:%04X\n", addr & 0xFFFFF,
+                memory[addr & 0xFFFFF] + 256 * memory[(addr + 1) & 0xFFFFF], ip);
     return memory[addr & 0xFFFFF] + 256 * memory[(addr + 1) & 0xFFFFF];
+}
+
+static int watch_on(void)
+{
+    if(watch_init < 0)
+    {
+        const char *e = getenv("EMU2_WATCHMEM");
+        watch_init = 0;
+        if(e && strlen(e) >= 9)
+        {
+            if(sscanf(e, "%8x-%8x,%8x-%8x", &watch_lo, &watch_hi, &watch_lo2, &watch_hi2) == 4)
+                watch_n2 = 1;
+            else if(sscanf(e, "%8x-%8x", &watch_lo, &watch_hi) == 2)
+                watch_n2 = 0;
+            watch_init = 1;
+        }
+    }
+    return watch_init == 1;
+}
+
+static int watch_hit(uint32_t addr)
+{
+    uint32_t a = addr & 0xFFFFF;
+    return (a >= watch_lo && a <= watch_hi) ||
+           (watch_n2 && a >= watch_lo2 && a <= watch_hi2);
 }
 
 static void SetMemAbsB(uint32_t addr, uint8_t val)
 {
+    if(watch_on() && watch_hit(addr))
+        debug(debug_cpu, "[Wmem] %05X <- %02x  at %04X:%04X\n", addr & 0xFFFFF, val, sregs[CS], ip);
     memory[0xFFFFF & addr] = val;
 }
 
 static void SetMemAbsW(uint32_t addr, uint16_t x)
 {
+    if(watch_on() && watch_hit(addr))
+        debug(debug_cpu, "[Wmemw] %05X <- %04x  at %04X:%04X\n", addr & 0xFFFFF, x, sregs[CS], ip);
     memory[addr & 0xFFFFF] = x;
     memory[(addr + 1) & 0xFFFFF] = x >> 8;
 }
@@ -989,6 +1061,20 @@ static void i_imul_r16w_d8(void)
 static void do_cjump(unsigned cond)
 {
     int8_t disp = FETCH_B();
+    // EMU2_TRACE_JCC=lo-hi: log conditional-jump outcomes for IP in range
+    // (finds which branch the program really takes; plain debug logs pre-jump IP).
+    static int jcc_init = -1;
+    static uint32_t jcc_lo, jcc_hi;
+    if(jcc_init < 0)
+    {
+        const char *e = getenv("EMU2_TRACE_JCC");
+        jcc_init = 0;
+        if(e && sscanf(e, "%8x-%8x", &jcc_lo, &jcc_hi) == 2)
+            jcc_init = 1;
+    }
+    if(jcc_init == 1 && ip >= jcc_lo && ip <= jcc_hi)
+        debug(debug_cpu, "[jcc] %04X:%04X cond=%d taken=%d\n", sregs[CS], ip,
+              !!cond, cond ? 1 : 0);
     if(cond)
         ip = ip + disp;
 }
@@ -2882,6 +2968,28 @@ static void do_instruction(uint8_t code)
 {
     if(debug_active(debug_cpu) && segment_override == NoSeg)
         debug_instruction();
+
+    // EMU2_TRACE_CALLARGS=ip: at start of instruction at that IP, dump the
+    // top 8 stack words (the pushed far-dword args of comparator helpers).
+    {
+        static uint32_t args_addr = 0xFFFFFFFF;
+        static int args_init = -1;
+        if(args_init < 0)
+        {
+            const char *e = getenv("EMU2_TRACE_CALLARGS");
+            args_addr = e ? (uint32_t)strtoul(e, NULL, 16) : 0xFFFFFFFFu;
+            args_init = 1;
+        }
+        if((uint32_t)((cpuGetIP() + 0xFFFF) & 0xFFFF) == args_addr)
+        {
+            uint32_t sp = sregs[SS] * 16 + cpuGetSP();
+            debug(debug_cpu, "[args] @%04X: ", args_addr);
+            for(int w = 0; w < 8; w++)
+                debug(debug_cpu, "%04x ", GetMemAbsW(sp + 2 * w));
+            debug(debug_cpu, " AX=%04X\n", cpuGetAX());
+        }
+    }
+
     switch(code)
     {
     case 0x00: OP_br8(ADD);

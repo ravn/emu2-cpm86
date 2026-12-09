@@ -868,9 +868,14 @@ int cpm86_load_cmd(FILE *f, const char *cmdline)
 // Byte results are returned in AL (and copied to BL); word results in BX/AX.
 // ===========================================================================
 
+static int bdos_traced_func = -1;  // set at entry when EMU2_TRACE_BDOS active
+
 static void bdos_ret(uint16_t v)
 {
     // CP/M-86 returns the result in AL/BL (byte) and BX/AX (word).
+    if(bdos_traced_func >= 0)
+        fprintf(stderr, "[bdosret] f=%02x -> AX=%04x\n", bdos_traced_func, v);
+    bdos_traced_func = -1;
     cpuSetAX(v);
     cpuSetBX(v);
 }
@@ -1377,6 +1382,7 @@ void intr_cpm_bdos(void)
         fprintf(stderr, "[bdos] f=%02x AX=%04x BX=%04x CX=%04x DX=%04x from %04x:%04x\n",
                 func, cpuGetAX(), cpuGetBX(), cpuGetCX(), cpuGetDX(),
                 memory[sb + 2] | (memory[sb + 3] << 8), memory[sb] | (memory[sb + 1] << 8));
+        bdos_traced_func = func;
     }
 
     // BDOS preserves SI/DI/BP/DS/SS (CP/M-86 System Guide S4.1); not ES.

@@ -545,6 +545,9 @@ static int dos_rw_record_fcb(unsigned addr, int write, int update, int seq)
     FILE *f = handles[get_fcb_handle()];
     if(!f)
     {
+        if(getenv("EMU2_TRACE_RW"))
+            fprintf(stderr, "[rw] FAIL-nohandle addr=%08x fcb=%08x fcb0=%02x\n",
+                    addr, get_fcb(), memory[get_fcb()]);
         dos_error = 6;
         return 1; // no data read/write
     }
@@ -568,12 +571,19 @@ static int dos_rw_record_fcb(unsigned addr, int write, int update, int seq)
     if(!buf || !rsize)
     {
         debug(debug_dos, "\tbuffer pointer invalid\n");
+        if(getenv("EMU2_TRACE_RW"))
+            fprintf(stderr, "[rw] FAIL-nobuf addr=%08x fcb=%08x rsize=%u rand=%u\n",
+                    addr, fcb, rsize, get32(0x21 + fcb));
         dos_error = 9;
         return 2; // segment wrap in DTA
     }
     // Seek to block and read
     if(fseek(f, pos, SEEK_SET))
+    {
+        if(getenv("EMU2_TRACE_RW"))
+            fprintf(stderr, "[rw] FAIL-seek fcb=%08x pos=%u\n", fcb, pos);
         return 1; // no data read
+    }
     // Read / Write
     if(write)
         handle_written[get_fcb_handle()] = 1;
@@ -615,7 +625,9 @@ static int dos_rw_record_fcb(unsigned addr, int write, int update, int seq)
     {
         // Past-EOF reads return EOF *and* zero the DTA record (real CP/M-86
         // behaviour); leaving stale buffer bytes lets callers copy garbage.
-        memset(buf, 0, rsize);
+        // EMU2_NO_EOF_ZERO=1 ablates the zeroing for A/B experiments.
+        if(!getenv("EMU2_NO_EOF_ZERO"))
+            memset(buf, 0, rsize);
         return 1; // EOF on read
     }
     else if(write)
@@ -1578,8 +1590,8 @@ static void psp_save_vectors(uint16_t psp_seg)
 void intr21(void)
 {
     if(getenv("EMU2_TRACE_BDOS"))
-        fprintf(stderr, "[dos21] AX=%04x BX=%04x CX=%04x DX=%04x from %04x:%04x\n",
-                cpuGetAX(), cpuGetBX(), cpuGetCX(), cpuGetDX(),
+        fprintf(stderr, "[dos21] AX=%04x BX=%04x CX=%04x DX=%04x DS=%04x ES=%04x from %04x:%04x\n",
+                cpuGetAX(), cpuGetBX(), cpuGetCX(), cpuGetDX(), cpuGetDS(), cpuGetES(),
                 cpuGetStack(2), cpuGetStack(0));
     // Check CP/M call, INT 21h from address 0x000C0
     if(cpuGetAddress(cpuGetStack(2), cpuGetStack(0)) == 0xC2)
