@@ -417,3 +417,40 @@ exec emu2 "$prog" "$@"
 ```
 
 Tiny cost, huge win when something rare fires once at 3 AM.
+
+
+## 8086 disassembly + C source in debuggers (`--sym` & `cpm86-core2elf.py`)
+
+Standard GDB, LLDB, and CLion lock `elf32-i386` cores to 32-bit disassembly.
+Choose the tool based on whether you need real 16-bit 8086 instructions, C
+source/variables, or both:
+
+1. **All-in-one 16-bit 8086 disasm + C source + locals (`analyze-core.py`):**
+   ```sh
+   .venv/bin/python3 tools/analyze-core.py foo.core --map foo.map --sym foo.sym --source-lines 3
+   ```
+   Uses Capstone (`CS_MODE_16`) for 8086 disassembly at `CS:IP` and a pure-Python
+   DWARF-2 reader (supporting `addr_size=2`) for `file:line`, source context, and
+   `SS:BP` locals/structs/pointers.
+
+2. **C frames, source lines, and variables in GDB / LLDB / CLion (`cpm86-core2elf.py`):**
+   ```sh
+   .venv/bin/python3 tools/cpm86-core2elf.py foo.core --sym foo.sym --map foo.map -o foo
+   ```
+   Relocates code/DWARF to flat physical addresses at `VMA_BASE=0x100000` and
+   generates synthetic `.debug_frame` CFI rules from `DW_AT_return_address`:
+   - **Docker `gdb`** (mount the source tree at the same path for `list`):
+     ```sh
+     docker run --rm -v "$PWD:$PWD" cpm86-gdb -batch \
+       -ex "file $PWD/foo.debug.elf" -ex "core-file $PWD/foo.debug.core" \
+       -ex "bt full" -ex "list"
+     ```
+   - **CLion / macOS LLDB:** open `foo.debug.elf` + `foo.debug.core`, then run
+     `target modules load --file foo.debug.elf .text 0x100000` in the LLDB console
+     (note: disassembly in GDB/LLDB/CLion remains 32-bit `i386`).
+
+3. **8086 instructions interleaved with C source (`wdis -s` & raw RAM):**
+   - Watcom `wdis -s foo.obj` (on `-d2` objects) gives clean 16-bit 8086 assembly
+     interleaved with C source lines.
+   - GNU `objdump -D -b binary -m i8086 --start-address=0x... --stop-address=0x... ram.bin`
+     disassembles any physical range from an `EMU2_RAMDUMP` image.

@@ -303,7 +303,7 @@ def parse_debug_line(line_data, stmt_off):
         p = line_data.find(b'\x00', p) + 1
     p += 1
     # file_names
-    files = ['<unknown>']
+    files = [('<unknown>', '')]
     while p < unit_end and line_data[p] != 0:
         end = line_data.find(b'\x00', p)
         fname = line_data[p:end].decode('utf-8', errors='replace')
@@ -311,7 +311,7 @@ def parse_debug_line(line_data, stmt_off):
         _, p = read_uleb128(line_data, p)  # dir_idx
         _, p = read_uleb128(line_data, p)  # mtime
         _, p = read_uleb128(line_data, p)  # length
-        files.append(Path(fname).name)
+        files.append((Path(fname).name, fname))
     p = stmt_off + 10 + pro_len
 
     addr, file_idx, line = 0, 1, 1
@@ -319,8 +319,8 @@ def parse_debug_line(line_data, stmt_off):
     rows = []
 
     def emit():
-        fname = files[file_idx] if 0 <= file_idx < len(files) else '<unknown>'
-        rows.append((addr, fname, line))
+        fname, fpath = files[file_idx] if 0 <= file_idx < len(files) else ('<unknown>', '')
+        rows.append((addr, fname, line, fpath))
 
     while p < unit_end:
         op = line_data[p]
@@ -338,7 +338,8 @@ def parse_debug_line(line_data, stmt_off):
                     addr = int.from_bytes(line_data[p+1:ext_end], 'little')
                 elif ext_op == 3:  # DW_LNE_define_file
                     end = line_data.find(b'\x00', p + 1)
-                    files.append(Path(line_data[p+1:end].decode('utf-8', errors='replace')).name)
+                    raw_fn = line_data[p+1:end].decode('utf-8', errors='replace')
+                    files.append((Path(raw_fn).name, raw_fn))
                 # ext_op == 4: DW_LNE_WATCOM_set_segment_OLD (ignore segment selector)
             p = ext_end
         elif op < opcode_base:
@@ -394,9 +395,10 @@ def parse_dwarf_sym(path):
         off += 11
         abbrevs = parse_abbrev_table(abbrev_sec, abbr_off)
 
-        types = {}  # die_off -> (name, byte_size, target_off)
+        types = {}  # die_off -> (name, byte_size, target_off, members_or_None)
         cu_name = ''
-        stack = []  # stack of (tag, func_dict_or_None)
+        cu_path = ''
+        stack = []  # stack of (tag, func_or_struct_dict_or_None)
 
         while off < cu_end:
             die_off = off
@@ -416,20 +418,40 @@ def parse_dwarf_sym(path):
             if isinstance(seg_blk, (bytes, bytearray)) and len(seg_blk) >= 3 and seg_blk[0] == 0x0a:
                 seg_val = struct.unpack_from('<H', seg_blk, 1)[0]
 
-            cur_func = None
+            cur_node = None
             if tag == 0x11:  # DW_TAG_compile_unit
-                cu_name = Path(attrs.get(0x03, '')).name
+                cu_path = attrs.get(0x03, '')
+                cu_name = Path(cu_path).name
                 if 0x10 in attrs and line_sec:  # DW_AT_stmt_list
                     try:
                         lines.extend(parse_debug_line(line_sec, attrs[0x10]))
                     except Exception:
                         pass
             elif tag == 0x24:  # DW_TAG_base_type
-                types[die_off] = (attrs.get(0x03, 'base'), attrs.get(0x0b, 2), None)
+                types[die_off] = (attrs.get(0x03, 'base'), attrs.get(0x0b, 2), None, None)
+            elif tag == 0x13:  # DW_TAG_structure_type
+                members = []
+                sname = attrs.get(0x03, '<struct>')
+                types[die_off] = (f'struct {sname}', attrs.get(0x0b, 0), None, members)
+                cur_node = ('struct', members)
+            elif tag == 0x0d:  # DW_TAG_member
+                parent_struct = next((n[1] for _, n in reversed(stack) if n and n[0] == 'struct'), None)
+                if parent_struct is not None:
+                    mloc = attrs.get(0x38)  # DW_AT_data_member_location
+                    moff = 0
+                    if isinstance(mloc, (bytes, bytearray)) and len(mloc) >= 2 and mloc[0] == 0x23:
+                        moff, _ = read_uleb128(mloc, 1)
+                    elif isinstance(mloc, int):
+                        moff = mloc
+                    parent_struct.append({
+                        'name': attrs.get(0x03, '?'),
+                        'type_off': attrs.get(0x49),
+                        'offset': moff,
+                    })
             elif tag in (0x0f, 0x16, 0x26, 0x35):  # pointer, typedef, const, volatile
                 tname = attrs.get(0x03, '*' if tag == 0x0f else '')
                 bsize = attrs.get(0x0b, addr_size if tag == 0x0f else None)
-                types[die_off] = (tname, bsize, attrs.get(0x49))
+                types[die_off] = (tname, bsize, attrs.get(0x49), None)
             elif tag == 0x2e:  # DW_TAG_subprogram
                 low_pc = attrs.get(0x11)
                 high_pc = attrs.get(0x12)
@@ -439,19 +461,21 @@ def parse_dwarf_sym(path):
                 if isinstance(ret_loc, (bytes, bytearray)) and len(ret_loc) >= 2 and ret_loc[0] == 0x91:
                     ret_fbreg, _ = read_sleb128(ret_loc, 1)
                 if low_pc is not None and high_pc is not None:
-                    cur_func = {
+                    fn_dict = {
                         'name': name,
                         'seg': seg_val,
                         'low_pc': low_pc,
                         'high_pc': high_pc,
                         'ret_fbreg': ret_fbreg,
                         'cu_name': cu_name,
+                        'cu_path': cu_path,
                         'locals': [],
                         '_types': types,
                     }
-                    funcs.append(cur_func)
+                    funcs.append(fn_dict)
+                    cur_node = ('func', fn_dict)
             elif tag in (0x05, 0x34):  # DW_TAG_formal_parameter, DW_TAG_variable
-                parent_func = next((f for _, f in reversed(stack) if f is not None), None)
+                parent_func = next((n[1] for _, n in reversed(stack) if n and n[0] == 'func'), None)
                 if parent_func is not None:
                     loc = attrs.get(0x02)  # DW_AT_location
                     fbreg = None
@@ -470,28 +494,35 @@ def parse_dwarf_sym(path):
                 dwarf_syms.setdefault(seg_val or 1, []).append((attrs[0x11], attrs.get(0x03, '?')))
 
             if has_children:
-                stack.append((tag, cur_func))
+                stack.append((tag, cur_node))
 
         off = cu_end
 
-    # Resolve local variable type names and byte sizes
+    # Resolve local variable type names, byte sizes, and struct members
     def resolve_type(types_map, toff, depth=0):
         if toff is None or toff not in types_map or depth > 8:
-            return '?', 2
-        tname, bsize, next_off = types_map[toff]
+            return '?', 2, None
+        tname, bsize, next_off, members = types_map[toff]
         if next_off is not None:
-            sub_name, sub_size = resolve_type(types_map, next_off, depth + 1)
+            sub_name, sub_size, sub_members = resolve_type(types_map, next_off, depth + 1)
             if tname == '*':
-                return f'{sub_name}*', bsize or 2
-            return tname or sub_name, bsize or sub_size
-        return tname or '?', bsize or 2
+                return f'{sub_name}*', bsize or 2, None
+            return tname or sub_name, bsize or sub_size, sub_members
+        resolved_members = None
+        if members:
+            resolved_members = []
+            for m in members:
+                mt, ms, _ = resolve_type(types_map, m['type_off'], depth + 1)
+                resolved_members.append({'name': m['name'], 'type_name': mt, 'byte_size': ms, 'offset': m['offset']})
+        return tname or '?', bsize or 2, resolved_members
 
     for fn in funcs:
         tmap = fn.pop('_types')
         for loc in fn['locals']:
-            tname, bsize = resolve_type(tmap, loc.pop('type_off'))
+            tname, bsize, members = resolve_type(tmap, loc.pop('type_off'))
             loc['type_name'] = tname
             loc['byte_size'] = bsize
+            loc['members'] = members
 
     for s in dwarf_syms.values():
         s.sort()
@@ -509,17 +540,32 @@ def resolve_dwarf_func(log_seg, ip, funcs):
 
 
 def resolve_dwarf_line(ip, lines, fn=None):
-    """Find source file:line at or before ip (optionally bounded by fn)."""
+    """Find (fname, line, fpath) at or before ip (optionally bounded by fn)."""
     lo = fn['low_pc'] if fn else 0
     best = None
-    for addr, fname, line in lines:
+    for row in lines:
+        addr, fname, line = row[0], row[1], row[2]
+        fpath = row[3] if len(row) > 3 else ''
         if addr < lo:
             continue
         if addr <= ip:
-            best = (fname, line)
+            best = (fname, line, fpath)
         else:
             break
     return best
+
+
+def read_cstr_preview(mem, phys, maxlen=32):
+    """Read a printable ASCII string preview from physical RAM."""
+    chars = []
+    for i in range(maxlen):
+        if phys + i >= len(mem):
+            break
+        b = mem[phys + i]
+        if b == 0:
+            break
+        chars.append(chr(b) if 32 <= b < 127 else '.')
+    return ''.join(chars)
 
 
 # ---------------------------------------------------------------------------
@@ -644,8 +690,8 @@ def walk_stack(regs, mem, segs, syms, cs_base, n_words=16, funcs=None, lines=Non
     return lines_out, frames
 
 
-def dump_dwarf_locals(mem, ss, bp, fn, lines):
-    """Format local variables and parameters for a frame at SS:BP."""
+def dump_dwarf_locals(mem, ss, ds, bp, fn):
+    """Format local variables, pointers, and struct fields for a frame at SS:BP."""
     out = []
     for loc in fn['locals']:
         if loc['artificial'] or loc['fbreg'] is None:
@@ -653,7 +699,24 @@ def dump_dwarf_locals(mem, ss, bp, fn, lines):
         off = (bp + loc['fbreg']) & 0xFFFF
         phys = seg_off_to_phys(ss, off)
         sz = loc['byte_size']
-        if sz == 1:
+        tname = loc['type_name']
+        members = loc.get('members')
+        if members:
+            fields = []
+            for m in members:
+                mphys = seg_off_to_phys(ss, (off + m['offset']) & 0xFFFF)
+                msz = m['byte_size']
+                if msz == 1:
+                    mval = f'0x{read_phys8(mem, mphys):02X}'
+                elif msz == 4:
+                    mlo = read_phys16(mem, mphys)
+                    mhi = read_phys16(mem, (mphys + 2) & 0xFFFFF)
+                    mval = f'0x{mlo | (mhi << 16):08X}'
+                else:
+                    mval = f'0x{read_phys16(mem, mphys):04X}'
+                fields.append(f'{m["name"]}={mval}')
+            val_str = '{' + ', '.join(fields) + '}'
+        elif sz == 1:
             raw = read_phys8(mem, phys)
             val_str = f'0x{raw:02X} ({raw})'
         elif sz == 4:
@@ -661,13 +724,34 @@ def dump_dwarf_locals(mem, ss, bp, fn, lines):
             hi = read_phys16(mem, (phys + 2) & 0xFFFFF)
             raw = lo | (hi << 16)
             val_str = f'0x{raw:08X} ({raw})'
+            if 'char*' in tname and hi != 0:
+                s = read_cstr_preview(mem, seg_off_to_phys(hi, lo))
+                val_str = f'{hi:04X}:{lo:04X} -> "{s}"'
         else:
             raw = read_phys16(mem, phys)
             sval = raw - 0x10000 if raw >= 0x8000 else raw
             val_str = f'0x{raw:04X} ({sval})'
+            if 'char*' in tname and raw != 0:
+                s = read_cstr_preview(mem, seg_off_to_phys(ds, raw))
+                val_str += f' -> "{s}"'
         kind = 'param' if loc['is_param'] else 'local'
         sign = '+' if loc['fbreg'] >= 0 else ''
-        out.append(f'    {kind:<5} {loc["type_name"]} {loc["name"]} @ [BP{sign}{loc["fbreg"]}] (SS:{off:04X}) = {val_str}')
+        out.append(f'    {kind:<5} {tname} {loc["name"]} @ [BP{sign}{loc["fbreg"]}] (SS:{off:04X}) = {val_str}')
+    return out
+
+
+def format_source_context(fpath, cu_path, target_line, context=3):
+    """Return ±context source lines around target_line if file exists on disk."""
+    p = Path(fpath) if fpath and Path(fpath).is_file() else (Path(cu_path) if cu_path and Path(cu_path).is_file() else None)
+    if p is None:
+        return []
+    src_lines = p.read_text(errors='replace').splitlines()
+    lo = max(1, target_line - context)
+    hi = min(len(src_lines), target_line + context)
+    out = []
+    for ln in range(lo, hi + 1):
+        mark = '->' if ln == target_line else '  '
+        out.append(f'    {mark} {ln:4d} | {src_lines[ln - 1]}')
     return out
 
 
@@ -683,6 +767,7 @@ def main():
     ap.add_argument('--mem-around', help='also dump 64B around this guest linear addr (hex)', default=None)
     ap.add_argument('--stack-words', type=int, default=16)
     ap.add_argument('--disasm-bytes', type=int, default=32)
+    ap.add_argument('--source-lines', type=int, default=3, help='source context lines per DWARF frame (0 to disable)')
     args = ap.parse_args()
 
     regs, mem, _, _, _ = parse_elf_core(args.core)
@@ -774,7 +859,10 @@ def main():
                 src = resolve_dwarf_line(f_ip, dlines, fn)
                 src_str = f' [{src[0]}:{src[1]}]' if src else ''
                 print(f'  {fn["name"]} + 0x{f_ip - fn["low_pc"]:X}{src_str} (BP={frame_bp:04X}, {role})')
-                for lline in dump_dwarf_locals(mem, ss, frame_bp, fn, dlines):
+                if src and args.source_lines > 0:
+                    for sline in format_source_context(src[2], fn.get('cu_path', ''), src[1], args.source_lines):
+                        print(sline)
+                for lline in dump_dwarf_locals(mem, ss, regs['ds'], frame_bp, fn):
                     print(lline)
 
     if args.mem_around:
